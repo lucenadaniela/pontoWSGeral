@@ -757,7 +757,7 @@ def main():
         layout="wide",
     )
 
-    st.title("📊 Processador de Horas Extras – WS Transportes")
+    st.title("📊 Processador de Jornada Geral – WS Transportes")
     st.markdown(
         """
 Este aplicativo lê o **relatório bruto de Horas Extras / Folha de Ponto** (.xlsx),
