@@ -1,10 +1,7 @@
-# app_horas_extras.py
-# -*- coding: utf-8 -*-
 
 import re
 import unicodedata
 from io import BytesIO
-from datetime import datetime
 
 import pandas as pd
 import numpy as np  # <<< NOVO
@@ -38,8 +35,12 @@ CANONICAL_MAP = {
     "cpf": "CPF",
     "data": "Data",
     "previstas": "Previstas",
+    "prevista": "Previstas",
     "trabalhadas": "Trabalhadas",
-    "abonadas": "Abonadas",        # NOVO
+    "trabalhada": "Trabalhadas",
+    "abonadas": "Abonadas",
+    "abono": "Abonadas",
+    "abon": "Abonadas",
     "atrasos": "Atrasos",
     "noturnas": "Noturnas",
     "hr. ficta": "Horas Fictas",
@@ -57,13 +58,13 @@ def parse_time_to_timedelta(value):
     if pd.isna(value):
         return pd.NaT
 
+    if isinstance(value, pd.Timedelta):
+        return value
+
     s = str(value).strip()
 
     if s == "" or s in {"-", "—", "–", "--", "nan", "None"}:
         return pd.NaT
-
-    if isinstance(value, pd.Timedelta):
-        return value
 
     if re.match(r"^\d{1,2}:\d{2}$", s):
         try:
@@ -131,13 +132,13 @@ def format_timedelta_signed(td: pd.Timedelta) -> str:
 
 def _build_long_from_folha_ponto(raw: pd.DataFrame) -> pd.DataFrame:
     """
-    Novo parser para o layout de 'Folha de Ponto' da imagem:
+    Parser para layout de 'Folha de Ponto':
 
     DADOS DO COLABORADOR
     ...
-    DIA / MÊS | PONTOS | TRABALHADAS | ABONO | PREVISTAS | SALDO
+    DIA / MÊS | PONTOS | TRABALHADA(S) | ABON(O) | PREVISTA(S) | SALDO
 
-    Retorna um DF já no padrão:
+    Retorna DF padrão:
     Colaborador, CPF, Data, Previstas, Trabalhadas, Abonadas, Faltas,...
     """
     # localizar blocos "DADOS DO COLABORADOR"
@@ -145,9 +146,8 @@ def _build_long_from_folha_ponto(raw: pd.DataFrame) -> pd.DataFrame:
         lambda r: r.astype(str).str.contains("DADOS DO COLABORADOR", na=False).any(),
         axis=1,
     )
-    block_starts = [i for i in raw.index if mask_blocks[i]]
+    block_starts = [i for i in raw.index if bool(mask_blocks.loc[i])]
     if not block_starts:
-        # não é esse layout
         return pd.DataFrame()
 
     n_rows, n_cols = raw.shape
@@ -159,10 +159,17 @@ def _build_long_from_folha_ponto(raw: pd.DataFrame) -> pd.DataFrame:
                 return i
         return None
 
-    def find_col_idx(header_row, label):
-        row = raw.iloc[header_row].astype(str)
-        hits = np.where(row.str.contains(label, case=False, na=False))[0]
-        return int(hits[0]) if hits.size else None
+    def find_col_idx_any(header_row, labels):
+        """
+        Acha coluna do cabeçalho procurando por qualquer label (lista).
+        Ex.: ["TRABALHADAS","TRABALHADA","TRABALHAD"]
+        """
+        row = raw.iloc[header_row].astype(str).str.upper()
+        for label in labels:
+            hits = np.where(row.str.contains(str(label).upper(), na=False, regex=False))[0]
+            if hits.size:
+                return int(hits[0])
+        return None
 
     def extract_value_after_label(block_start, block_end, label):
         """
@@ -175,7 +182,7 @@ def _build_long_from_folha_ponto(raw: pd.DataFrame) -> pd.DataFrame:
             for j, val in enumerate(srow):
                 if label in str(val):
                     for k in range(j + 1, len(row)):
-                        v = row[k]
+                        v = row.iloc[k]  # posicional, mais seguro
                         if (not pd.isna(v)) and str(v).strip() != "":
                             return v
         return None
@@ -187,12 +194,31 @@ def _build_long_from_folha_ponto(raw: pd.DataFrame) -> pd.DataFrame:
         if header_row is None:
             continue
 
-        # índices das colunas principais
-        col_data = find_col_idx(header_row, "DIA / MÊS")
-        col_pontos = find_col_idx(header_row, "PONTOS")
-        col_trab = find_col_idx(header_row, "TRABALHADAS")
-        col_abono = find_col_idx(header_row, "ABONO")
-        col_prev = find_col_idx(header_row, "PREVISTAS")
+        # índices das colunas principais (robusto para TRABALHADA / PREVISTA / ABON)
+        col_data = find_col_idx_any(header_row, ["DIA / MÊS", "DIA/MÊS", "DIA", "MÊS"])
+        col_pontos = find_col_idx_any(header_row, ["PONTOS", "PONTO"])
+        col_trab = find_col_idx_any(header_row, ["TRABALHADAS", "TRABALHADA", "TRABALHAD"])
+        col_abono = find_col_idx_any(header_row, ["ABONO", "ABON"])
+        col_prev = find_col_idx_any(header_row, ["PREVISTAS", "PREVISTA", "PREVIST"])
+        # col_saldo = find_col_idx_any(header_row, ["SALDO"])  # opcional
+
+        # se não achou o mínimo, não segue e evita "list index out of range"
+        missing_cols = []
+        if col_data is None:
+            missing_cols.append("DIA / MÊS")
+        if col_trab is None:
+            missing_cols.append("TRABALHADA(S)")
+        if col_prev is None:
+            missing_cols.append("PREVISTA(S)")
+
+        if missing_cols:
+            header_preview = raw.iloc[header_row].tolist()
+            raise ValueError(
+                "Encontrei o bloco 'DADOS DO COLABORADOR', mas não consegui localizar as colunas: "
+                + ", ".join(missing_cols)
+                + "\n\n👉 No seu arquivo pode estar como TRABALHADA / PREVISTA / ABON."
+                + f"\n\nCabeçalho detectado (linha {header_row}):\n{header_preview}"
+            )
 
         # informações do colaborador
         nome_val = extract_value_after_label(start, header_row, "Nome:")
@@ -216,11 +242,10 @@ def _build_long_from_folha_ponto(raw: pd.DataFrame) -> pd.DataFrame:
 
             if isinstance(v_data, str) and v_data.strip().startswith("Total"):
                 break  # fim do quadro diário
-            if pd.isna(v_data):
+            if pd.isna(v_data) or str(v_data).strip() == "":
                 r += 1
                 continue
 
-            data_val = v_data
             pontos_val = raw.iloc[r, col_pontos] if col_pontos is not None else None
             trab_val = raw.iloc[r, col_trab] if col_trab is not None else None
             abono_val = raw.iloc[r, col_abono] if col_abono is not None else None
@@ -235,7 +260,7 @@ def _build_long_from_folha_ponto(raw: pd.DataFrame) -> pd.DataFrame:
                 {
                     "Colaborador": str(nome_val).strip() if nome_val is not None else "",
                     "CPF": cpf_str,
-                    "Data": data_val,
+                    "Data": v_data,
                     "Previstas": prev_val,
                     "Trabalhadas": trab_val,
                     "Abonadas": abono_val,
@@ -259,7 +284,7 @@ def _build_long_from_solides(raw: pd.DataFrame) -> pd.DataFrame:
         lambda row: row.astype(str).str.contains("Previstas", case=False, na=False).any(),
         axis=1,
     )
-    header_idx = [i for i in raw.index if mask_previstas[i]]
+    header_idx = [i for i in raw.index if bool(mask_previstas.loc[i])]
 
     if not header_idx:
         return pd.DataFrame()
@@ -290,17 +315,14 @@ def detect_blocks_and_build_long(raw: pd.DataFrame) -> pd.DataFrame:
     2) Senão, tenta o parser antigo do relatório Sólides;
     3) Se nenhum funcionar, dispara erro explicando.
     """
-    # tenta novo layout (Folha de Ponto)
     long_df = _build_long_from_folha_ponto(raw)
     if not long_df.empty:
         return long_df
 
-    # se não for esse layout, tenta o formato antigo
     long_df = _build_long_from_solides(raw)
     if not long_df.empty:
         return long_df
 
-    # se chegou aqui, nenhum formato bateu
     raise ValueError(
         "Não consegui identificar o layout do relatório.\n"
         "- Para Folha de Ponto, preciso da área 'DADOS DO COLABORADOR' com o quadro DIA / MÊS.\n"
@@ -317,12 +339,11 @@ def classify_weeks(dates: pd.Series) -> pd.Series:
     Classifica cada data em Semana 1..5 com a regra:
 
     - Semana 1: do dia 26 até o último dia do mês ANTERIOR.
-      Ex.: 26/11 a 30/11.
     - No mês vigente:
         Semana 2: dias 01 a 07
         Semana 3: dias 08 a 14
         Semana 4: dias 15 a 21
-        Semana 5: dias 22 em diante (22, 23, 24, 25...).
+        Semana 5: dias 22 em diante.
     """
     if dates.empty:
         return pd.Series(dtype="object")
@@ -330,15 +351,12 @@ def classify_weeks(dates: pd.Series) -> pd.Series:
     dts = pd.to_datetime(dates, errors="coerce")
     dts_norm = dts.dt.normalize()
 
-    # lista de (ano, mês) presentes no relatório, em ordem
     ym_list = sorted({(d.year, d.month) for d in dts_norm.dropna()})
     if not ym_list:
         return pd.Series(["Semana 1"] * len(dts), index=dates.index)
 
-    # mês anterior (onde começa o período, ex.: novembro)
     prev_year, prev_month = ym_list[0]
 
-    # mês vigente (normalmente o segundo mês da lista)
     if len(ym_list) > 1:
         curr_year, curr_month = ym_list[1]
     else:
@@ -350,14 +368,9 @@ def classify_weeks(dates: pd.Series) -> pd.Series:
 
         y, m, day = d.year, d.month, d.day
 
-        # Semana 1: dias do mês anterior, do dia 26 até o fim
         if (y == prev_year) and (m == prev_month):
-            if day >= 26:
-                return "Semana 1"
-            # se vier algo antes do dia 26, forçamos também para Semana 1
             return "Semana 1"
 
-        # Semanas do mês vigente
         if (y == curr_year) and (m == curr_month):
             if 1 <= day <= 7:
                 return "Semana 2"
@@ -368,11 +381,9 @@ def classify_weeks(dates: pd.Series) -> pd.Series:
             else:
                 return "Semana 5"
 
-        # Qualquer coisa fora desse range (caso raro) joga em Semana 5
         return "Semana 5"
 
     return dts_norm.apply(_classify)
-
 
 
 # =========================================================
@@ -425,12 +436,8 @@ def clean_and_enrich(long_df: pd.DataFrame) -> pd.DataFrame:
     required = ["Colaborador", "CPF", "Data", "Previstas", "Trabalhadas"]
     missing = [c for c in required if c not in df.columns]
     if missing:
-        raise ValueError(
-            "Colunas obrigatórias ausentes no relatório tratado: "
-            + ", ".join(missing)
-        )
+        raise ValueError("Colunas obrigatórias ausentes no relatório tratado: " + ", ".join(missing))
 
-    # Colunas opcionais, incluindo ABONADAS
     for opt in ["Abonadas", "Atrasos", "Noturnas", "Horas Fictas", "Faltas"]:
         if opt not in df.columns:
             df[opt] = pd.NA
@@ -457,22 +464,14 @@ def clean_and_enrich(long_df: pd.DataFrame) -> pd.DataFrame:
     df["CPF"] = df["CPF"].astype(str).str.strip()
 
     # Conversão para Timedelta
-    time_cols = [
-        "Previstas",
-        "Trabalhadas",
-        "Abonadas",
-        "Atrasos",
-        "Noturnas",
-        "Horas Fictas",
-        "Faltas",
-    ]
+    time_cols = ["Previstas", "Trabalhadas", "Abonadas", "Atrasos", "Noturnas", "Horas Fictas", "Faltas"]
     for col in time_cols:
         df[f"{col}_td"] = df[col].apply(parse_time_to_timedelta)
         df[f"{col}_td"] = df[f"{col}_td"].fillna(pd.Timedelta(0))
 
     zero = pd.Timedelta(0)
 
-    # ===== ATRASOS: Trabalhadas - Previstas (se NEGATIVO) =====
+    # ATRASOS: Trabalhadas - Previstas (se NEGATIVO) -> vira positivo de atraso
     df["Atrasos_td"] = df["Trabalhadas_td"] - df["Previstas_td"]
     df["Atrasos_td"] = df["Atrasos_td"].where(df["Atrasos_td"] < zero, zero)
 
@@ -493,49 +492,29 @@ def clean_and_enrich(long_df: pd.DataFrame) -> pd.DataFrame:
     two_hours = pd.to_timedelta(2, unit="h")
 
     # Dias normais → 50/70
-    df.loc[mask_normal, "HE50_td"] = df.loc[mask_normal, "Excedente_td"].clip(
-        lower=zero, upper=two_hours
-    )
-    df.loc[mask_normal, "HE70_td"] = (
-        df.loc[mask_normal, "Excedente_td"] - df.loc[mask_normal, "HE50_td"]
-    ).clip(lower=zero)
+    df.loc[mask_normal, "HE50_td"] = df.loc[mask_normal, "Excedente_td"].clip(lower=zero, upper=two_hours)
+    df.loc[mask_normal, "HE70_td"] = (df.loc[mask_normal, "Excedente_td"] - df.loc[mask_normal, "HE50_td"]).clip(lower=zero)
 
     # Domingos/feriados → 100%
     df.loc[mask_especial, ["HE50_td", "HE70_td"]] = zero
     df.loc[mask_especial, "HE100_td"] = df.loc[mask_especial, "Excedente_td"]
 
-    # ===== REGRA ESPECIAL: SEM PREVISTAS E TRABALHOU (escala 0) =====
-    mask_sem_previstas = (
-        (df["Previstas_td"] == zero)
-        & (df["Trabalhadas_td"] > zero)
-        & (~mask_especial)
-    )
+    # REGRA: SEM PREVISTAS E TRABALHOU (escala 0) -> 100% (se não for domingo/feriado já tratado)
+    mask_sem_previstas = (df["Previstas_td"] == zero) & (df["Trabalhadas_td"] > zero) & (~mask_especial)
     df.loc[mask_sem_previstas, ["HE50_td", "HE70_td"]] = zero
     df.loc[mask_sem_previstas, "HE100_td"] = df.loc[mask_sem_previstas, "Excedente_td"]
 
-    # ===== REGRAS DE ABONO =====
-    # 1) Abonadas > 0 e NÃO trabalhou → não conta atraso nem banco
+    # REGRAS DE ABONO
     mask_abono_sem_trabalho = (df["Abonadas_td"] > zero) & (df["Trabalhadas_td"] == zero)
-    df.loc[
-        mask_abono_sem_trabalho,
-        ["Atrasos_td", "Excedente_td", "HE50_td", "HE70_td", "HE100_td"],
-    ] = zero
+    df.loc[mask_abono_sem_trabalho, ["Atrasos_td", "Excedente_td", "HE50_td", "HE70_td", "HE100_td"]] = zero
 
-    # 2) Abonadas > 0 e trabalhou > 0 → tudo que trabalhou vai pra 100%
     mask_abono_com_trabalho = (df["Abonadas_td"] > zero) & (df["Trabalhadas_td"] > zero)
     df.loc[mask_abono_com_trabalho, "Atrasos_td"] = zero
-    df.loc[mask_abono_com_trabalho, "Excedente_td"] = df.loc[
-        mask_abono_com_trabalho, "Trabalhadas_td"
-    ]
+    df.loc[mask_abono_com_trabalho, "Excedente_td"] = df.loc[mask_abono_com_trabalho, "Trabalhadas_td"]
     df.loc[mask_abono_com_trabalho, ["HE50_td", "HE70_td"]] = zero
-    df.loc[mask_abono_com_trabalho, "HE100_td"] = df.loc[
-        mask_abono_com_trabalho, "Excedente_td"
-    ]
-
-    # ======================================================
+    df.loc[mask_abono_com_trabalho, "HE100_td"] = df.loc[mask_abono_com_trabalho, "Excedente_td"]
 
     df["Semana"] = classify_weeks(df["Data"])
-
     df = df.sort_values(["Colaborador", "Data"]).reset_index(drop=True)
     return df
 
@@ -555,8 +534,6 @@ def build_weekly_sheets(df: pd.DataFrame) -> dict:
     - Abonadas
     - Faltas
     - Horas Fictas
-
-    Mas essas colunas continuam existindo internamente para os cálculos.
     """
     weeks = {}
     zero = pd.Timedelta(0)
@@ -566,7 +543,6 @@ def build_weekly_sheets(df: pd.DataFrame) -> dict:
         sub = df[df["Semana"] == wname].copy()
 
         if sub.empty:
-            # aba vazia com colunas certas (sem Abonadas / Faltas / Horas Fictas)
             out = pd.DataFrame(
                 columns=[
                     "Semana",
@@ -585,18 +561,12 @@ def build_weekly_sheets(df: pd.DataFrame) -> dict:
             weeks[wname] = out
             continue
 
-        # ordena por colaborador + data
         sub = sub.sort_values(["Colaborador", "CPF", "Data"]).reset_index(drop=True)
 
         linhas = []
 
-        # agrupa por colaborador + CPF para colocar TOTAL embaixo
         for (colab, cpf), g in sub.groupby(["Colaborador", "CPF"], sort=False):
-
-            # --- 1) linhas diárias ---
             for _, r in g.iterrows():
-                # TRABALHADAS para exibição:
-                # se tiver ABONO e nenhuma hora trabalhada, mostrar Abonadas
                 worked_display = r["Trabalhadas_td"]
                 if (r["Abonadas_td"] > zero) and (r["Trabalhadas_td"] == zero):
                     worked_display = r["Abonadas_td"]
@@ -617,24 +587,18 @@ def build_weekly_sheets(df: pd.DataFrame) -> dict:
                     }
                 )
 
-            # --- 2) linha TOTAL do colaborador na semana ---
             soma_prev = g["Previstas_td"].sum()
-            soma_atra = g["Atrasos_td"].sum()          # NEGATIVO
-            soma_he50 = g["HE50_td"].sum()             # 50% BRUTO
+            soma_atra = g["Atrasos_td"].sum()
+            soma_he50 = g["HE50_td"].sum()
             soma_he70 = g["HE70_td"].sum()
             soma_he100 = g["HE100_td"].sum()
             soma_not = g["Noturnas_td"].sum()
 
-            # Trabalhadas TOTAL para exibição (replicando abono nos dias sem trabalho)
             worked_display_series = g["Trabalhadas_td"].copy()
             mask_abono_sem_trab = (g["Abonadas_td"] > zero) & (g["Trabalhadas_td"] == zero)
-            worked_display_series = worked_display_series.where(
-                ~mask_abono_sem_trab,
-                g["Abonadas_td"]
-            )
+            worked_display_series = worked_display_series.where(~mask_abono_sem_trab, g["Abonadas_td"])
             soma_trab_display = worked_display_series.sum()
 
-            # Total 50 semanal (líquido) = 50 BRUTO + ATRASOS (negativo)
             total50_semana_td = soma_he50 + soma_atra
 
             linhas.append(
@@ -764,7 +728,7 @@ Este aplicativo lê o **relatório bruto de Horas Extras / Folha de Ponto** (.xl
 detecta automaticamente o cabeçalho real e calcula **HE 50% / HE 70% / HE 100%**
 com as regras que você já definiu.
 
-- Se for o modelo novo (Folha de Ponto), ele lê de **DIA / MÊS, TRABALHADAS, ABONO, PREVISTAS**;
+- Se for o modelo novo (Folha de Ponto), ele lê de **DIA / MÊS, TRABALHADA(S), ABON(O), PREVISTA(S)**;
 - Se for o modelo antigo do Sólides, continua funcionando igual.
         """
     )
@@ -779,7 +743,7 @@ com as regras que você já definiu.
         return
 
     try:
-        raw = pd.read_excel(uploaded_file, sheet_name=0, header=None, dtype=str)
+        raw = pd.read_excel(uploaded_file, sheet_name=0, header=None)  # sem dtype=str aqui
         long_df = detect_blocks_and_build_long(raw)
         df_final = clean_and_enrich(long_df)
 
@@ -799,7 +763,8 @@ com as regras que você já definiu.
         )
 
     except Exception as e:
-        st.error(f"⚠️ Erro ao processar o arquivo: {e}")
+        st.error("⚠️ Erro ao processar o arquivo.")
+        st.exception(e)  # mostra o stacktrace completo
 
 
 if __name__ == "__main__":
